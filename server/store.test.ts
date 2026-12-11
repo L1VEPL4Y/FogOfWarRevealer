@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Store } from './store';
+import { flattenForSave, Store } from './store';
 
 let dir: string;
 beforeEach(async () => {
@@ -78,5 +78,72 @@ describe('Store', () => {
 		await store.deleteMap(map.id);
 		expect(store.activeMapId).toBeNull();
 		expect(store.listMaps()).toEqual([]);
+	});
+});
+
+describe('saved masks', () => {
+	it('saves, loads (as an undoable op) and deletes masks', async () => {
+		const store = new Store(dir);
+		await store.init();
+		const map = await addMap(store);
+		store.setActive(map.id);
+		store.pushOp(map.id, { type: 'stroke', id: 'a', mode: 'reveal', size: 5, points: [[1, 1]] });
+		store.pushOp(map.id, { type: 'fill', id: 'b', mode: 'hide' });
+		store.pushOp(map.id, {
+			type: 'shape',
+			id: 'c',
+			mode: 'reveal',
+			shape: 'rect',
+			points: [
+				[0, 0],
+				[5, 5]
+			]
+		});
+
+		const [meta] = store.saveMask(map.id, ' Room 1 ')!;
+		expect(meta.name).toBe('Room 1');
+		// Saving again under the same name replaces the mask instead of adding one.
+		expect(store.saveMask(map.id, 'room 1')).toHaveLength(1);
+
+		store.pushOp(map.id, { type: 'fill', id: 'd', mode: 'reveal' });
+		const op = store.loadMask(map.id, meta.id)!;
+		expect(op.type).toBe('restore');
+		// Only what is needed to redraw the fog was saved: from the last "hide all" on.
+		expect(op.ops.map((o) => o.id)).toEqual(['b', 'c']);
+		expect(store.snapshot({ playerScreen: null, playersConnected: 0 }).ops.at(-1)).toEqual(op);
+		expect(store.undo(map.id)!.at(-1)?.id).toBe('d');
+
+		await store.flush();
+		const reloaded = new Store(dir);
+		await reloaded.init();
+		expect(reloaded.snapshot({ playerScreen: null, playersConnected: 0 }).masks).toHaveLength(1);
+		expect(reloaded.deleteMask(map.id, meta.id)).toEqual([]);
+	});
+
+	it('does not nest loaded masks when saving again', () => {
+		const inner = [{ type: 'fill' as const, id: 'f', mode: 'hide' as const }];
+		const flat = flattenForSave([
+			{ type: 'stroke', id: 'old', mode: 'reveal', size: 1, points: [[0, 0]] },
+			{ type: 'restore', id: 'r', name: 'x', ops: inner },
+			{ type: 'stroke', id: 'new', mode: 'reveal', size: 1, points: [[0, 0]] }
+		]);
+		expect(flat.map((o) => o.id)).toEqual(['f', 'new']);
+	});
+
+	it('persists the grid', async () => {
+		const store = new Store(dir);
+		await store.init();
+		const map = await addMap(store);
+		store.setActive(map.id);
+		store.setGrid(map.id, { visible: true, size: 70, offsetX: 5, offsetY: 10 });
+		await store.flush();
+		const reloaded = new Store(dir);
+		await reloaded.init();
+		expect(reloaded.snapshot({ playerScreen: null, playersConnected: 0 }).grid).toEqual({
+			visible: true,
+			size: 70,
+			offsetX: 5,
+			offsetY: 10
+		});
 	});
 });

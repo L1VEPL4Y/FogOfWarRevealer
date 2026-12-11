@@ -8,7 +8,8 @@
 
 <script lang="ts">
 	import { mapImageUrl, type Connection } from '$lib/client/connection.svelte';
-	import { panBy, screenToImage, wheelZoomFactor, zoomAt } from '$lib/render/camera';
+	import { panBy, screenToImage, visibleRect, wheelZoomFactor, zoomAt } from '$lib/render/camera';
+	import { drawGrid } from '$lib/render/grid';
 	import { FogLayer } from '$lib/render/fog-layer';
 	import type { MapMeta, Point, ScreenSize, View } from '$lib/shared/protocol';
 	import { onMount, untrack } from 'svelte';
@@ -128,6 +129,8 @@
 		);
 		ctx.imageSmoothingQuality = 'high';
 		if (image) ctx.drawImage(image, 0, 0, map.width, map.height);
+		// Below the fog, so the players don't see grid lines over hidden areas.
+		drawGrid(ctx, connection.grid, map, visibleRect(view, size), view.scale);
 		if (fog) {
 			ctx.globalAlpha = fogOpacity;
 			ctx.drawImage(fog.canvas, 0, 0, map.width, map.height);

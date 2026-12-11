@@ -1,10 +1,13 @@
 // The browser side of the WebSocket: keeps a reactive copy of the shared state
 // and reconnects on its own when the server restarts.
 import {
+	DEFAULT_GRID,
 	WS_PATH,
 	type ClientMessage,
 	type FogOp,
+	type Grid,
 	type MapMeta,
+	type SavedMaskMeta,
 	type Point,
 	type Role,
 	type ScreenSize,
@@ -28,6 +31,9 @@ export class Connection {
 	playerScreen = $state<ScreenSize | null>(null);
 	playersConnected = $state(0);
 	blackout = $state(false);
+	grid = $state<Grid>({ ...DEFAULT_GRID });
+	/** Masks saved on the server for the active map. */
+	masks = $state<SavedMaskMeta[]>([]);
 	/** Number of fog ops, so the UI can enable "undo". The ops themselves are not reactive (they can be large). */
 	opCount = $state(0);
 
@@ -105,6 +111,8 @@ export class Connection {
 				this.playerScreen = s.playerScreen;
 				this.playersConnected = s.playersConnected;
 				this.blackout = s.blackout;
+				this.grid = s.grid;
+				this.masks = s.masks;
 				this.setOps(s.ops);
 				break;
 			}
@@ -129,6 +137,12 @@ export class Connection {
 				break;
 			case 'blackout':
 				this.blackout = msg.value;
+				break;
+			case 'grid':
+				this.grid = msg.grid;
+				break;
+			case 'masks':
+				this.masks = msg.masks;
 				break;
 		}
 	}
@@ -178,6 +192,24 @@ export class Connection {
 	setBlackout(value: boolean) {
 		this.blackout = value;
 		this.send({ t: 'blackout', value });
+	}
+
+	setGrid(grid: Grid) {
+		this.grid = grid;
+		if (this.activeMapId) this.send({ t: 'grid', mapId: this.activeMapId, grid });
+	}
+
+	saveMask(name: string) {
+		if (this.activeMapId) this.send({ t: 'save-mask', mapId: this.activeMapId, name });
+	}
+
+	/** The server answers with the op that applies the mask. */
+	loadMask(maskId: string) {
+		if (this.activeMapId) this.send({ t: 'load-mask', mapId: this.activeMapId, maskId });
+	}
+
+	deleteMask(maskId: string) {
+		if (this.activeMapId) this.send({ t: 'delete-mask', mapId: this.activeMapId, maskId });
 	}
 
 	reportPlayerScreen(size: ScreenSize) {

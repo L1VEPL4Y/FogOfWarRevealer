@@ -2,6 +2,7 @@
 <script lang="ts">
 	import type { MapMeta } from '$lib/shared/protocol';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
+	import Popover from './Popover.svelte';
 
 	interface Props {
 		maps: MapMeta[];
@@ -17,19 +18,7 @@
 	}
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && onclose()} />
-
-<!-- Click outside closes the list. -->
-<button
-	type="button"
-	class="fixed inset-0 z-10 cursor-default"
-	aria-label="Close map list"
-	onclick={onclose}
-></button>
-
-<div
-	class="absolute top-full left-0 z-20 mt-2 max-h-[70vh] w-80 overflow-y-auto rounded-lg border border-zinc-700 bg-zinc-900 p-1 shadow-xl"
->
+<Popover {onclose}>
 	{#if maps.length === 0}
 		<p class="p-3 text-sm text-zinc-400">No maps yet. Upload one to get started.</p>
 	{/if}
@@ -64,4 +53,4 @@
 			</button>
 		</div>
 	{/each}
-</div>
+</Popover>

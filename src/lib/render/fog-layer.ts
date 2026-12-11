@@ -1,6 +1,13 @@
 // The fog of war as a canvas: opaque black where the map is hidden, transparent where revealed.
 // It is rebuilt by replaying the list of fog operations, so every screen ends up identical.
-import type { FogOp, Point, ScreenSize, StrokeOp } from '$lib/shared/protocol';
+import {
+	replayStart,
+	type FogOp,
+	type Point,
+	type ScreenSize,
+	type ShapeOp,
+	type StrokeOp
+} from '$lib/shared/protocol';
 
 /** Longest side of the fog canvas. Larger maps get a scaled-down fog, which also softens its edges. */
 const MAX_FOG_SIDE = 4096;
@@ -34,16 +41,13 @@ export class FogLayer {
 
 	/** Redraws the fog from scratch. */
 	reset(ops: readonly FogOp[]) {
-		// A fill or an imported mask covers everything before it, so start there.
-		let start = 0;
-		for (let i = ops.length - 1; i >= 0; i--) {
-			if (ops[i].type !== 'stroke') {
-				start = i;
-				break;
-			}
-		}
+		this.replay(ops, ops);
+	}
+
+	/** Fog back to fully hidden, then `ops` from the last whole-fog op on (nothing before it is visible). */
+	private replay(ops: readonly FogOp[], allOps: readonly FogOp[]) {
 		this.fill('hide');
-		for (let i = start; i < ops.length; i++) this.apply(ops[i], ops);
+		for (let i = replayStart(ops); i < ops.length; i++) this.apply(ops[i], allOps);
 	}
 
 	/** Draws one new operation on top of the current fog. `allOps` is needed to redraw once a mask image loads. */
@@ -57,6 +61,12 @@ export class FogLayer {
 				break;
 			case 'image':
 				this.drawImage(op.src, allOps);
+				break;
+			case 'shape':
+				this.drawShape(op);
+				break;
+			case 'restore':
+				this.replay(op.ops, allOps);
 				break;
 		}
 	}
@@ -105,6 +115,15 @@ export class FogLayer {
 		ctx.stroke();
 	}
 
+	private drawShape(shape: ShapeOp) {
+		const ctx = this.ctx;
+		ctx.globalCompositeOperation = shape.mode === 'reveal' ? 'destination-out' : 'source-over';
+		ctx.fillStyle = 'black';
+		ctx.beginPath();
+		traceShape(ctx, shape);
+		ctx.fill();
+	}
+
 	private drawImage(src: string, allOps: readonly FogOp[]) {
 		const img = imageCache.get(src);
 		if (img?.complete && img.naturalWidth > 0) {
@@ -130,8 +149,7 @@ export class FogLayer {
 
 /** Renders the fog at full map resolution as a PNG, compatible with masks saved by older versions. */
 export async function exportMask(mapSize: ScreenSize, ops: readonly FogOp[]): Promise<Blob> {
-	const images = ops.filter((op) => op.type === 'image').map((op) => loadImage(op.src));
-	await Promise.all(images);
+	await Promise.all(imageSources(ops).map(loadImage));
 	const layer = new FogLayer(mapSize, undefined, Infinity);
 	layer.reset(ops);
 	try {
@@ -141,6 +159,33 @@ export async function exportMask(mapSize: ScreenSize, ops: readonly FogOp[]): Pr
 	} finally {
 		layer.destroy();
 	}
+}
+
+/** Mask images used by the ops, including inside loaded saved masks. */
+function imageSources(ops: readonly FogOp[]): string[] {
+	return ops.flatMap((op) =>
+		op.type === 'image' ? [op.src] : op.type === 'restore' ? imageSources(op.ops) : []
+	);
+}
+
+/** Adds a shape's outline to the current path (in map-image coordinates). */
+export function traceShape(
+	ctx: CanvasRenderingContext2D,
+	{ shape, points }: Pick<ShapeOp, 'shape' | 'points'>
+) {
+	if (shape === 'polygon') {
+		ctx.moveTo(points[0][0], points[0][1]);
+		for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
+		ctx.closePath();
+		return;
+	}
+	const [[x0, y0], [x1, y1]] = points;
+	const x = Math.min(x0, x1);
+	const y = Math.min(y0, y1);
+	const w = Math.abs(x1 - x0);
+	const h = Math.abs(y1 - y0);
+	if (shape === 'rect') ctx.rect(x, y, w, h);
+	else ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
 }
 
 function loadImage(src: string): Promise<void> {

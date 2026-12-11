@@ -1,6 +1,13 @@
 // Checks incoming WebSocket messages. The app runs on a trusted LAN, but a malformed
 // message should never corrupt the stored state or crash the server.
-import type { ClientMessage, FogOp, Point, ScreenSize, View } from '../src/lib/shared/protocol';
+import type {
+	ClientMessage,
+	FogOp,
+	Grid,
+	Point,
+	ScreenSize,
+	View
+} from '../src/lib/shared/protocol';
 
 const MAX_POINTS_PER_MESSAGE = 10_000;
 const MAX_ID_LENGTH = 100;
@@ -51,10 +58,34 @@ export function isFogOp(v: unknown): v is FogOp {
 			return isMode(v.mode);
 		case 'image':
 			return typeof v.src === 'string' && v.src.startsWith('data:image/');
+		case 'shape':
+			return (
+				isMode(v.mode) &&
+				isPoints(v.points) &&
+				(v.shape === 'polygon'
+					? v.points.length >= 3
+					: (v.shape === 'rect' || v.shape === 'ellipse') && v.points.length === 2)
+			);
+		// 'restore' ops are only created by the server, when a saved mask is loaded.
 		default:
 			return false;
 	}
 }
+
+function isGrid(v: unknown): v is Grid {
+	return (
+		isObject(v) &&
+		typeof v.visible === 'boolean' &&
+		isFiniteNumber(v.size) &&
+		v.size >= 2 &&
+		v.size <= 10_000 &&
+		isFiniteNumber(v.offsetX) &&
+		isFiniteNumber(v.offsetY)
+	);
+}
+
+const isMaskName = (v: unknown): v is string =>
+	typeof v === 'string' && v.trim().length > 0 && v.length <= 100;
 
 export function parseClientMessage(raw: string): ClientMessage | null {
 	let msg: unknown;
@@ -85,6 +116,13 @@ export function parseClientMessage(raw: string): ClientMessage | null {
 			return isScreenSize(msg.size) ? (msg as ClientMessage) : null;
 		case 'blackout':
 			return typeof msg.value === 'boolean' ? (msg as ClientMessage) : null;
+		case 'grid':
+			return isId(msg.mapId) && isGrid(msg.grid) ? (msg as ClientMessage) : null;
+		case 'save-mask':
+			return isId(msg.mapId) && isMaskName(msg.name) ? (msg as ClientMessage) : null;
+		case 'load-mask':
+		case 'delete-mask':
+			return isId(msg.mapId) && isId(msg.maskId) ? (msg as ClientMessage) : null;
 		default:
 			return null;
 	}

@@ -100,6 +100,25 @@ export class Hub {
 				store.setBlackout(msg.value);
 				this.broadcast({ t: 'blackout', value: msg.value });
 				break;
+			case 'grid':
+				if (store.setGrid(msg.mapId, msg.grid))
+					this.broadcast({ t: 'grid', grid: msg.grid }, client);
+				break;
+			case 'save-mask':
+			case 'delete-mask': {
+				const masks =
+					msg.t === 'save-mask'
+						? store.saveMask(msg.mapId, msg.name)
+						: store.deleteMask(msg.mapId, msg.maskId);
+				if (masks) this.broadcast({ t: 'masks', masks });
+				break;
+			}
+			case 'load-mask': {
+				// Created here, so it goes to everyone, the sender included.
+				const op = store.loadMask(msg.mapId, msg.maskId);
+				if (op) this.broadcast({ t: 'op', op });
+				break;
+			}
 		}
 	}
 

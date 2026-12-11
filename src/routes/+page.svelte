@@ -1,9 +1,12 @@
-<!-- DM screen: manage maps, paint the fog and steer the player screen. -->
+<!-- DM screen: manage maps, edit the fog and steer the player screen. -->
 <script lang="ts">
 	import { Connection, newId, uploadMap } from '$lib/client/connection.svelte';
+	import GridControls from '$lib/components/GridControls.svelte';
 	import MapCanvas, { type PointerPhase } from '$lib/components/MapCanvas.svelte';
 	import MapLibrary from '$lib/components/MapLibrary.svelte';
+	import MasksPanel from '$lib/components/MasksPanel.svelte';
 	import ToolButton from '$lib/components/ToolButton.svelte';
+	import { FogTools, type DrawTool } from '$lib/dm/fog-tools.svelte';
 	import {
 		fitView,
 		imageToScreen,
@@ -12,26 +15,30 @@
 		zoomAroundImagePoint
 	} from '$lib/render/camera';
 	import { exportMask } from '$lib/render/fog-layer';
-	import type { Point, ScreenSize, View } from '$lib/shared/protocol';
+	import type { FogMode, Point, ScreenSize, View } from '$lib/shared/protocol';
 	import ChevronDown from '@lucide/svelte/icons/chevron-down';
+	import Circle from '@lucide/svelte/icons/circle';
 	import Crosshair from '@lucide/svelte/icons/crosshair';
-	import Download from '@lucide/svelte/icons/download';
 	import ExternalLink from '@lucide/svelte/icons/external-link';
 	import Eye from '@lucide/svelte/icons/eye';
 	import EyeOff from '@lucide/svelte/icons/eye-off';
 	import Hand from '@lucide/svelte/icons/hand';
-	import ImageUp from '@lucide/svelte/icons/image-up';
+	import Lasso from '@lucide/svelte/icons/lasso';
+	import Layers from '@lucide/svelte/icons/layers';
 	import MapIcon from '@lucide/svelte/icons/map';
 	import Maximize from '@lucide/svelte/icons/maximize';
 	import Monitor from '@lucide/svelte/icons/monitor';
 	import MonitorOff from '@lucide/svelte/icons/monitor-off';
+	import Paintbrush from '@lucide/svelte/icons/paintbrush';
+	import Pentagon from '@lucide/svelte/icons/pentagon';
+	import Square from '@lucide/svelte/icons/square';
 	import Undo2 from '@lucide/svelte/icons/undo-2';
 	import Upload from '@lucide/svelte/icons/upload';
 	import ZoomIn from '@lucide/svelte/icons/zoom-in';
 	import ZoomOut from '@lucide/svelte/icons/zoom-out';
-	import { onDestroy } from 'svelte';
+	import { onDestroy, type Component } from 'svelte';
 
-	type Tool = 'pan' | 'reveal' | 'hide' | 'player';
+	type Tool = 'pan' | 'player' | DrawTool;
 
 	const conn = new Connection('dm');
 	onDestroy(() => conn.close());
@@ -39,20 +46,52 @@
 	const MIN_BRUSH = 5;
 	const MAX_BRUSH = 1000;
 
-	let tool = $state<Tool>('reveal');
+	let tool = $state<Tool>('brush');
+	let mode = $state<FogMode>('reveal');
 	let brushSize = $state(80);
 	let view = $state<View | null>(null);
 	let size = $state<ScreenSize>({ width: 0, height: 0 });
 	let cursorPoint = $state<Point | null>(null);
 	let spaceHeld = $state(false);
 	let libraryOpen = $state(false);
+	let masksOpen = $state(false);
 	let busy = $state<string | null>(null);
 
 	let mapInput: HTMLInputElement;
 	let maskInput: HTMLInputElement;
 
 	const map = $derived(conn.activeMap);
-	const canDraw = $derived(map !== null && !spaceHeld);
+	const isDrawTool = (t: Tool): t is DrawTool => t !== 'pan' && t !== 'player';
+
+	const fogTools = new FogTools(conn, () => ({
+		tool: isDrawTool(tool) ? tool : 'brush',
+		mode,
+		brushSize,
+		scale: view?.scale ?? 1
+	}));
+
+	const drawTools: { tool: DrawTool; icon: Component; title: string }[] = [
+		{ tool: 'brush', icon: Paintbrush, title: 'Brush (B)' },
+		{ tool: 'rect', icon: Square, title: 'Rectangle (M) — hold Shift for a square' },
+		{ tool: 'ellipse', icon: Circle, title: 'Ellipse (O) — hold Shift for a circle' },
+		{ tool: 'lasso', icon: Lasso, title: 'Lasso (L) — drag around an area' },
+		{
+			tool: 'polygon',
+			icon: Pentagon,
+			title:
+				'Polygon (P) — click the corners; double-click, Enter or click the first corner to finish'
+		}
+	];
+
+	function setTool(next: Tool) {
+		fogTools.cancel();
+		tool = next;
+	}
+
+	function setMode(next: FogMode) {
+		mode = next;
+		if (!isDrawTool(tool)) setTool('brush');
+	}
 
 	// Fit the DM camera whenever a different map becomes active.
 	let fittedMapId: string | null = null;
@@ -60,43 +99,29 @@
 		if (!map || size.width === 0) return;
 		if (fittedMapId !== map.id) {
 			fittedMapId = map.id;
+			fogTools.cancel();
 			view = fitView(map, size, 24);
 		}
 	});
 
-	// ---- Brush and player-view dragging ----
+	// ---- Pointer input ----
 
-	let stroke: { id: string; last: Point } | null = null;
 	let playerDrag: Point | null = null;
 
 	function onpointer(phase: PointerPhase, e: PointerEvent, p: Point) {
 		cursorPoint = phase === 'leave' ? null : p;
-		if (phase === 'down') {
-			if (e.button !== 0) return;
-			if (tool === 'reveal' || tool === 'hide') {
-				stroke = { id: newId(), last: p };
-				conn.addOp({ type: 'stroke', id: stroke.id, mode: tool, size: brushSize, points: [p] });
-			} else if (tool === 'player') {
-				playerDrag = p;
-			}
-		} else if (phase === 'move') {
-			if (stroke) {
-				// Skip points closer than a fraction of the brush: they add data but no visible change.
-				const minStep = Math.max(1, brushSize / 8);
-				if (Math.hypot(p[0] - stroke.last[0], p[1] - stroke.last[1]) >= minStep) {
-					conn.addPoints(stroke.id, [p]);
-					stroke.last = p;
-				}
-			} else if (playerDrag && conn.playerView) {
-				const v = conn.playerView;
-				conn.setPlayerView({ ...v, x: v.x + p[0] - playerDrag[0], y: v.y + p[1] - playerDrag[1] });
-				playerDrag = p;
-			}
-		} else {
-			if (stroke && (p[0] !== stroke.last[0] || p[1] !== stroke.last[1]) && phase === 'up') {
-				conn.addPoints(stroke.id, [p]);
-			}
-			stroke = null;
+		if (isDrawTool(tool)) {
+			fogTools.pointer(phase, e, p);
+			return;
+		}
+		if (tool !== 'player') return;
+		if (phase === 'down' && e.button === 0) {
+			playerDrag = p;
+		} else if (phase === 'move' && playerDrag && conn.playerView) {
+			const v = conn.playerView;
+			conn.setPlayerView({ ...v, x: v.x + p[0] - playerDrag[0], y: v.y + p[1] - playerDrag[1] });
+			playerDrag = p;
+		} else if (phase === 'up' || phase === 'leave') {
 			playerDrag = null;
 		}
 	}
@@ -113,7 +138,13 @@
 	}
 
 	const cursor = $derived(
-		!map || tool === 'pan' || spaceHeld ? 'grab' : tool === 'player' ? 'move' : 'none'
+		!map || tool === 'pan' || spaceHeld
+			? 'grab'
+			: tool === 'player'
+				? 'move'
+				: tool === 'brush'
+					? 'none'
+					: 'crosshair'
 	);
 
 	function overlay(ctx: CanvasRenderingContext2D, v: View, screen: ScreenSize) {
@@ -133,18 +164,8 @@
 			ctx.fillStyle = ctx.strokeStyle;
 			ctx.fillText(conn.blackout ? 'Players (blacked out)' : 'Players', x0 + 6, y0 - 6);
 		}
-		// Brush outline.
-		if (cursorPoint && (tool === 'reveal' || tool === 'hide') && canDraw) {
-			const [cx, cy] = imageToScreen(v, screen, cursorPoint[0], cursorPoint[1]);
-			const radius = Math.max(2, (brushSize / 2) * v.scale);
-			ctx.beginPath();
-			ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-			ctx.lineWidth = 3;
-			ctx.strokeStyle = 'rgba(0,0,0,0.6)';
-			ctx.stroke();
-			ctx.lineWidth = 1.5;
-			ctx.strokeStyle = tool === 'reveal' ? '#fde68a' : '#93c5fd';
-			ctx.stroke();
+		if (isDrawTool(tool) && !spaceHeld) {
+			fogTools.drawPreview(ctx, v, screen, cursorPoint);
 		}
 	}
 
@@ -217,7 +238,7 @@
 		});
 	}
 
-	function saveMask() {
+	function downloadMask() {
 		if (!map) return;
 		const target = map;
 		run('Exporting mask…', async () => {
@@ -230,11 +251,21 @@
 		});
 	}
 
-	function fill(mode: 'reveal' | 'hide') {
-		conn.addOp({ type: 'fill', id: newId(), mode });
+	function fill(fillMode: FogMode) {
+		conn.addOp({ type: 'fill', id: newId(), mode: fillMode });
 	}
 
 	// ---- Keyboard shortcuts ----
+
+	const toolKeys: Record<string, Tool> = {
+		h: 'pan',
+		b: 'brush',
+		m: 'rect',
+		o: 'ellipse',
+		l: 'lasso',
+		p: 'polygon',
+		v: 'player'
+	};
 
 	function onkeydown(e: KeyboardEvent) {
 		const target = e.target as HTMLElement;
@@ -245,25 +276,40 @@
 			return;
 		}
 		if (e.ctrlKey || e.metaKey || e.altKey) return;
+		const key = e.key.toLowerCase();
+		if (e.shiftKey) {
+			if (key === 'b') conn.setBlackout(!conn.blackout);
+			return;
+		}
+		if (key in toolKeys) {
+			setTool(toolKeys[key]);
+			return;
+		}
 		switch (e.key) {
 			case ' ':
 				e.preventDefault();
 				spaceHeld = true;
 				break;
-			case 'h':
-				tool = 'pan';
-				break;
 			case 'r':
-				tool = 'reveal';
+				setMode('reveal');
 				break;
 			case 'e':
-				tool = 'hide';
+				setMode('hide');
 				break;
-			case 'v':
-				tool = 'player';
+			case 'x':
+				setMode(mode === 'reveal' ? 'hide' : 'reveal');
 				break;
-			case 'b':
-				conn.setBlackout(!conn.blackout);
+			case 'g':
+				if (map) conn.setGrid({ ...conn.grid, visible: !conn.grid.visible });
+				break;
+			case 'Enter':
+				fogTools.finish();
+				break;
+			case 'Escape':
+				fogTools.cancel();
+				break;
+			case 'Backspace':
+				if (fogTools.removeLastPoint()) e.preventDefault();
 				break;
 			case '[':
 				brushSize = Math.max(MIN_BRUSH, Math.round(brushSize / 1.2));
@@ -317,34 +363,8 @@
 
 		<div class="mx-1 h-6 w-px bg-zinc-700"></div>
 
-		<!-- Tools -->
-		<ToolButton
-			title="Pan (H) — or drag with the right mouse button, or hold Space"
-			active={tool === 'pan'}
-			onclick={() => (tool = 'pan')}
-		>
-			<Hand size={18} />
-		</ToolButton>
-		<ToolButton
-			title="Reveal brush (R)"
-			active={tool === 'reveal'}
-			onclick={() => (tool = 'reveal')}
-		>
-			<Eye size={18} />
-		</ToolButton>
-		<ToolButton title="Hide brush (E)" active={tool === 'hide'} onclick={() => (tool = 'hide')}>
-			<EyeOff size={18} />
-		</ToolButton>
-		<ToolButton
-			title="Move the player screen (V) — drag to move, scroll to zoom"
-			active={tool === 'player'}
-			onclick={() => (tool = 'player')}
-		>
-			<Monitor size={18} />
-		</ToolButton>
-
 		<label
-			class="ml-2 flex items-center gap-2 text-sm text-zinc-300"
+			class={['flex items-center gap-2 text-sm text-zinc-300', tool !== 'brush' && 'opacity-40']}
 			title="Brush size in map pixels ([ and ])"
 		>
 			Brush
@@ -353,10 +373,14 @@
 				min={MIN_BRUSH}
 				max={MAX_BRUSH}
 				bind:value={brushSize}
-				class="w-32 accent-amber-500"
+				class="w-28 accent-amber-500"
 			/>
-			<span class="w-10 tabular-nums">{brushSize}</span>
+			<span class="w-9 tabular-nums">{brushSize}</span>
 		</label>
+
+		<div class="mx-1 h-6 w-px bg-zinc-700"></div>
+
+		<GridControls grid={conn.grid} disabled={!map} onchange={(grid) => conn.setGrid(grid)} />
 
 		<div class="mx-1 h-6 w-px bg-zinc-700"></div>
 
@@ -370,12 +394,27 @@
 		<ToolButton title="Cover the whole map in fog" disabled={!map} onclick={() => fill('hide')}>
 			Hide all
 		</ToolButton>
-		<ToolButton title="Import a mask PNG" disabled={!map} onclick={() => maskInput.click()}>
-			<ImageUp size={18} />
-		</ToolButton>
-		<ToolButton title="Download the mask as PNG" disabled={!map} onclick={saveMask}>
-			<Download size={18} />
-		</ToolButton>
+		<div class="relative">
+			<ToolButton
+				title="Saved masks"
+				active={masksOpen}
+				disabled={!map}
+				onclick={() => (masksOpen = !masksOpen)}
+			>
+				<Layers size={18} /> Masks
+			</ToolButton>
+			{#if masksOpen && map}
+				<MasksPanel
+					masks={conn.masks}
+					onsave={(name) => conn.saveMask(name)}
+					onload={(id) => conn.loadMask(id)}
+					ondelete={(id) => conn.deleteMask(id)}
+					onimport={() => maskInput.click()}
+					onexport={downloadMask}
+					onclose={() => (masksOpen = false)}
+				/>
+			{/if}
+		</div>
 
 		<!-- Player screen -->
 		<div class="ml-auto flex items-center gap-1">
@@ -428,7 +467,7 @@
 				<ZoomIn size={18} />
 			</ToolButton>
 			<ToolButton
-				title="Black out the player screen (B)"
+				title="Black out the player screen (Shift+B)"
 				active={conn.blackout}
 				onclick={() => conn.setBlackout(!conn.blackout)}
 			>
@@ -440,46 +479,100 @@
 		</div>
 	</header>
 
-	<main class="relative min-h-0 flex-1">
-		<MapCanvas
-			connection={conn}
-			{map}
-			bind:view
-			bind:size
-			fogOpacity={0.55}
-			background="#18181b"
-			{overlay}
-			{canPan}
-			{onpointer}
-			{onwheel}
-			{cursor}
-		/>
-
-		{#if !map}
-			<div class="pointer-events-none absolute inset-0 flex items-center justify-center">
-				<div class="pointer-events-auto text-center">
-					<p class="mb-3 text-zinc-400">
-						{conn.maps.length > 0
-							? 'Pick a map from the list, or upload a new one.'
-							: 'Upload a map to get started.'}
-					</p>
-					<button
-						type="button"
-						class="rounded-md bg-amber-500 px-4 py-2 font-medium text-zinc-950 hover:bg-amber-400"
-						onclick={() => mapInput.click()}
-					>
-						Upload map
-					</button>
-				</div>
-			</div>
-		{/if}
-
-		{#if busy}
-			<div
-				class="absolute top-3 left-1/2 -translate-x-1/2 rounded-md bg-zinc-800 px-3 py-1.5 text-sm shadow"
+	<div class="flex min-h-0 flex-1">
+		<!-- Tools -->
+		<nav
+			class="flex flex-col items-center gap-1 border-r border-zinc-800 bg-zinc-900 p-1.5"
+			aria-label="Tools"
+		>
+			<ToolButton
+				title="Pan (H) — or drag with the right mouse button, or hold Space"
+				active={tool === 'pan'}
+				onclick={() => setTool('pan')}
 			>
-				{busy}
-			</div>
-		{/if}
-	</main>
+				<Hand size={18} />
+			</ToolButton>
+			<div class="my-1 h-px w-6 bg-zinc-700"></div>
+			{#each drawTools as t (t.tool)}
+				<ToolButton title={t.title} active={tool === t.tool} onclick={() => setTool(t.tool)}>
+					<t.icon size={18} />
+				</ToolButton>
+			{/each}
+			<div class="my-1 h-px w-6 bg-zinc-700"></div>
+			<!-- What the drawing tools do -->
+			<ToolButton
+				title="Tools reveal the map (R) — X switches"
+				active={mode === 'reveal'}
+				onclick={() => setMode('reveal')}
+			>
+				<Eye size={18} />
+			</ToolButton>
+			<ToolButton
+				title="Tools hide the map again (E) — X switches"
+				active={mode === 'hide'}
+				onclick={() => setMode('hide')}
+			>
+				<EyeOff size={18} />
+			</ToolButton>
+			<div class="my-1 h-px w-6 bg-zinc-700"></div>
+			<ToolButton
+				title="Move the player screen (V) — drag to move, scroll to zoom"
+				active={tool === 'player'}
+				onclick={() => setTool('player')}
+			>
+				<Monitor size={18} />
+			</ToolButton>
+		</nav>
+
+		<main class="relative min-w-0 flex-1">
+			<MapCanvas
+				connection={conn}
+				{map}
+				bind:view
+				bind:size
+				fogOpacity={0.55}
+				background="#18181b"
+				{overlay}
+				{canPan}
+				{onpointer}
+				{onwheel}
+				{cursor}
+			/>
+
+			{#if !map}
+				<div class="pointer-events-none absolute inset-0 flex items-center justify-center">
+					<div class="pointer-events-auto text-center">
+						<p class="mb-3 text-zinc-400">
+							{conn.maps.length > 0
+								? 'Pick a map from the list, or upload a new one.'
+								: 'Upload a map to get started.'}
+						</p>
+						<button
+							type="button"
+							class="rounded-md bg-amber-500 px-4 py-2 font-medium text-zinc-950 hover:bg-amber-400"
+							onclick={() => mapInput.click()}
+						>
+							Upload map
+						</button>
+					</div>
+				</div>
+			{/if}
+
+			{#if tool === 'polygon' && fogTools.draft}
+				<div
+					class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-md bg-zinc-800/90 px-3 py-1.5 text-sm text-zinc-200 shadow"
+				>
+					Click to add corners · double-click or Enter to finish · Esc cancels
+				</div>
+			{/if}
+
+			{#if busy}
+				<div
+					class="absolute top-3 left-1/2 -translate-x-1/2 rounded-md bg-zinc-800 px-3 py-1.5 text-sm shadow"
+				>
+					{busy}
+				</div>
+			{/if}
+		</main>
+	</div>
 </div>
